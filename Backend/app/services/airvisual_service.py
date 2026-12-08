@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
+
+import httpx
 
 from ..config import get_settings
 from ..utils.cache import cached
@@ -10,6 +13,8 @@ from .aqi_utils import EMPTY_AIR_QUALITY, aqi_from_pollutants
 from .http_client import http_get
 from .openaq_service import get_openaq_measurement
 from .station_lookup import latest_air_quality_near, persist_air_quality
+
+logger = logging.getLogger(__name__)
 
 
 def _normalize_airvisual(data: dict[str, Any]) -> dict[str, Any]:
@@ -42,18 +47,46 @@ def get_air_quality(lat: float, lon: float) -> dict[str, Any]:
     settings = get_settings()
     live: dict[str, Any] = dict(EMPTY_AIR_QUALITY)
 
-    if settings.airvisual_api_key:
+    valid_coords = -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0
+    if not valid_coords:
+        logger.warning("Skipping AirVisual lookup for out-of-range coordinates lat=%s lon=%s", lat, lon)
+    elif settings.airvisual_api_key:
         try:
             data = http_get(
                 f"{settings.airvisual_api_url.rstrip('/')}/nearest_city",
                 params={
-                    "lat": lat,
-                    "lon": lon,
+                    "lat": round(float(lat), 6),
+                    "lon": round(float(lon), 6),
                     "key": settings.airvisual_api_key,
                 },
+                timeout=15.0,
             )
             live = _normalize_airvisual(data)
-        except Exception:
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            detail = ""
+            try:
+                body = exc.response.json()
+                detail = body.get("data", {}).get("message") or body.get("message") or ""
+            except Exception:
+                detail = exc.response.text[:150]
+            if status == 400 and detail == "city_not_found":
+                logger.info(
+                    "AirVisual nearest_city returned 400 city_not_found for lat=%s lon=%s; using fallback providers",
+                    lat,
+                    lon,
+                )
+            else:
+                logger.warning(
+                    "AirVisual API HTTP %s for lat=%s lon=%s detail=%s",
+                    status,
+                    lat,
+                    lon,
+                    detail,
+                )
+            live = dict(EMPTY_AIR_QUALITY)
+        except Exception as exc:
+            logger.warning("AirVisual API call failed for lat=%s lon=%s: %s", lat, lon, exc)
             live = dict(EMPTY_AIR_QUALITY)
 
     openaq = get_openaq_measurement(lat, lon)

@@ -10,6 +10,7 @@ import axios from 'axios';
 import { getAQICategory } from '../utils/aqiUtils';
 
 const BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000/api';
+export const AI_CHAT_TIMEOUT_MS = Number(import.meta.env.VITE_AI_CHAT_TIMEOUT_MS || 60000);
 
 const http = axios.create({
   baseURL: BASE,
@@ -20,8 +21,23 @@ const http = axios.create({
 http.interceptors.response.use(
   res => res,
   err => {
+    const isTimeout = err?.code === 'ECONNABORTED' || err?.code === 'ETIMEDOUT';
+    console.error('[API Error]', {
+      url: err?.config?.url,
+      status: err?.response?.status,
+      code: err?.code,
+      message: err?.message,
+      data: err?.response?.data,
+    });
+    if (isTimeout && err?.config?.isAIRequest) {
+      return Promise.reject(new Error('Gemini is taking longer than expected. Please retry.'));
+    }
+    if (isTimeout) {
+      return Promise.reject(new Error('The AQI service request timed out. Please retry.'));
+    }
     const msg =
       err?.response?.data?.detail ||
+      err?.response?.data?.error ||
       err?.response?.data?.message ||
       err?.message ||
       'Network error';
@@ -323,11 +339,23 @@ export async function markNotificationRead() {
 // -------------------------------------------------------------
 // AI / Gemini  POST /api/gemini/ask?question=&city=
 // -------------------------------------------------------------
-export async function sendAIMessage(message, city = '') {
+export async function sendAIMessage(message, city = '', requestId = crypto.randomUUID()) {
   const { data } = await http.post('/gemini/ask', null, {
     params: { question: message, city },
+    headers: { 'X-Request-ID': requestId },
+    timeout: AI_CHAT_TIMEOUT_MS,
+    isAIRequest: true,
   });
-  let rawContent = data.answer || 'No response from AI.';
+
+  if (data?.success === false) {
+    console.warn('[AI Chat] Backend returned fallback/error:', {
+      requestId,
+      source: data?.source,
+      error: data?.error,
+    });
+  }
+
+  const rawContent = extractAIAnswer(data);
 
   // Strip markdown hashes (### Header -> Header) and asterisks (***bold*** -> bold)
   let cleanContent = rawContent
@@ -337,11 +365,29 @@ export async function sendAIMessage(message, city = '') {
     .replace(/^\s*\*\s+/gm, '- ');     // Convert asterisk bullet points to clean dashes
 
   return {
-    id:        Date.now(),
+    id:        `assistant-${requestId}`,
+    requestId,
     role:      'assistant',
     content:   cleanContent,
     timestamp: new Date().toISOString(),
+    success:   data?.success ?? true,
+    isFallback: data?.success === false,
   };
+}
+
+export function extractAIAnswer(payload) {
+  const answer = typeof payload === 'string'
+    ? payload
+    : payload?.answer
+      ?? payload?.data?.answer
+      ?? (typeof payload?.response === 'string' ? payload.response : payload?.response?.answer)
+      ?? payload?.text
+      ?? payload?.message;
+  if (typeof answer !== 'string' || !answer.trim()) {
+    console.error('[AI Chat] Invalid or empty AI response payload:', payload);
+    throw new Error(payload?.error || 'AI service returned an invalid response. Please retry.');
+  }
+  return answer;
 }
 
 export function getAISuggestions() {

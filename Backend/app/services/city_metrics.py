@@ -23,7 +23,7 @@ def city_station_ids(db: Session, city: str):
 
 
 def aggregate_city_metrics(db: Session, city: str) -> dict[str, Any]:
-    station_subq = city_station_ids(db, city).subquery()
+    station_subq = city_station_ids(db, city).statement
 
     aq_vals = (
         db.query(

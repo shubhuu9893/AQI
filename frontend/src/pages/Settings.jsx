@@ -121,7 +121,19 @@ export default function Settings() {
 
   const save = async () => {
     try {
-      await updateSettings(settings);
+      let nextSettings = settings;
+      const trimmedName = profileNameInput.trim();
+      if (trimmedName) {
+        if (updateUserProfile) {
+          await updateUserProfile(trimmedName);
+        }
+        nextSettings = {
+          ...settings,
+          profile: { ...settings.profile, name: trimmedName },
+        };
+        setProfileNameInput('');
+      }
+      setSettings(nextSettings);
       addToast('Settings saved successfully', 'success');
     } catch (err) {
       console.error(err);

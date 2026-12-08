@@ -6,7 +6,7 @@ from typing import Any
 
 import httpx
 
-DEFAULT_TIMEOUT = 8.0
+DEFAULT_TIMEOUT = 60.0
 
 
 def http_get(

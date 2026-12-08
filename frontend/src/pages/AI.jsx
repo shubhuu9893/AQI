@@ -26,6 +26,7 @@ function TypingIndicator() {
 
 function Message({ msg }) {
   const isUser  = msg.role === 'user';
+  const isError = Boolean(msg.isError);
   const [copied, setCopied] = useState(false);
 
   // Sanitize content: strip any lingering *** or ** or ### markdown
@@ -42,22 +43,23 @@ function Message({ msg }) {
   return (
     <div style={{ display: 'flex', gap: 10, padding: '8px 16px', flexDirection: isUser ? 'row-reverse' : 'row' }}>
       <div style={{ width: 32, height: 32, borderRadius: '50%',
-        background: isUser ? 'linear-gradient(135deg,#6366f1,#8b5cf6)' : 'linear-gradient(135deg,#0ea5e9,#22c55e)',
+        background: isUser ? 'linear-gradient(135deg,#6366f1,#8b5cf6)' : isError ? 'var(--danger)' : 'linear-gradient(135deg,#0ea5e9,#22c55e)',
         display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }} aria-hidden="true">
         {isUser ? <User size={15} color="white" /> : <Bot size={15} color="white" />}
       </div>
       <div style={{ maxWidth: '75%', display: 'flex', flexDirection: 'column', gap: 4, alignItems: isUser ? 'flex-end' : 'flex-start' }}>
         <div style={{ padding: '10px 14px',
           borderRadius: isUser ? '12px 0 12px 12px' : '0 12px 12px 12px',
-          background: isUser ? 'var(--primary)' : 'var(--bg-surface-2)',
-          color: isUser ? 'white' : 'var(--text-primary)',
+          background: isUser ? 'var(--primary)' : isError ? 'var(--danger-light)' : 'var(--bg-surface-2)',
+          color: isUser ? 'white' : isError ? 'var(--danger-dark)' : 'var(--text-primary)',
+          border: isError ? '1px solid var(--danger)' : 'none',
           fontSize: 'var(--text-sm)', lineHeight: 1.65, boxShadow: 'var(--shadow-xs)',
           whiteSpace: 'pre-wrap' }}>
           {formattedContent}
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <span style={{ fontSize: 10, color: 'var(--text-muted)' }}>{formatTime(msg.timestamp)}</span>
-          {!isUser && (
+          {!isUser && !isError && (
             <button className="btn btn-ghost"
               style={{ padding: '2px 6px', fontSize: 10, color: 'var(--text-muted)', display: 'flex', alignItems: 'center', gap: 3 }}
               onClick={handleCopy} aria-label="Copy message">
@@ -85,6 +87,10 @@ export default function AIPage() {
   // Dedicated FIFO Queue instance for chat messaging (O(1) enqueue/dequeue)
   const queueRef = useRef(new MessageQueue());
   const isProcessingRef = useRef(false);
+  const pendingContentRef = useRef(new Set());
+  const sessionVersionRef = useRef(0);
+  const cityRef = useRef(city);
+  cityRef.current = city;
 
   const suggestions = getAISuggestions();
   const bottomRef   = useRef(null);
@@ -107,23 +113,47 @@ export default function AIPage() {
     // Dequeue next message in FIFO order
     const nextItem = queueRef.current.dequeue();
     setQueueCount(queueRef.current.size);
+    const activeSession = sessionVersionRef.current;
 
     try {
-      const aiMsg = await sendAIMessage(nextItem.content, city);
-      setMessages(prev => [...prev, aiMsg]);
+      const aiMsg = await sendAIMessage(nextItem.content, cityRef.current, nextItem.requestId);
+      if (sessionVersionRef.current !== activeSession) return;
+      setMessages(prev => prev.some(msg => msg.id === aiMsg.id) ? prev : [...prev, aiMsg]);
     } catch (err) {
-      setError(err.message ?? 'Failed to get response.');
+      const errMsg = err?.message || 'Failed to get response from Gemini. Please retry.';
+      console.error('[AI Chat] Request failed:', {
+        requestId: nextItem.requestId,
+        question: nextItem.content,
+        error: errMsg,
+      });
+      if (sessionVersionRef.current !== activeSession) return;
+      setError(errMsg);
+      setMessages(prev => {
+        const errorId = `error-${nextItem.requestId}`;
+        if (prev.some(msg => msg.id === errorId)) return prev;
+        return [
+          ...prev,
+          {
+            id: errorId,
+            role: 'assistant',
+            isError: true,
+            content: `Error: ${errMsg}`,
+            timestamp: new Date().toISOString(),
+          },
+        ];
+      });
     } finally {
+      pendingContentRef.current.delete(nextItem.content);
       isProcessingRef.current = false;
       setIsTyping(false);
-      // If items remain in queue, continue processing next one
-      if (!queueRef.current.isEmpty()) {
-        processQueue();
+      // If items remain in queue, schedule next item cleanly after state flush
+      if (!queueRef.current.isEmpty() && sessionVersionRef.current === activeSession) {
+        setTimeout(() => processQueue(), 0);
       } else {
         inputRef.current?.focus();
       }
     }
-  }, [city]);
+  }, []);
 
   /**
    * Enqueues a message into the FIFO queue and starts processing.
@@ -131,14 +161,17 @@ export default function AIPage() {
   const sendMessage = useCallback((text) => {
     const content = (text ?? input).trim();
     if (!content) return;
+    if (pendingContentRef.current.has(content)) return;
+    pendingContentRef.current.add(content);
 
-    // Immediately display user message in chat
-    const userMsg = { id: Date.now(), role: 'user', content, timestamp: new Date().toISOString() };
+    // Immediately display user message in chat with a distinct user-prefixed ID
+    const requestId = crypto.randomUUID();
+    const userMsg = { id: `user-${requestId}`, role: 'user', content, timestamp: new Date().toISOString() };
     setMessages(prev => [...prev, userMsg]);
     setInput('');
 
     // Enqueue message payload into MessageQueue
-    queueRef.current.enqueue({ id: userMsg.id, content });
+    queueRef.current.enqueue({ id: userMsg.id, requestId, content });
     setQueueCount(queueRef.current.size);
 
     // Trigger queue processor
@@ -146,6 +179,17 @@ export default function AIPage() {
   }, [input, processQueue]);
 
   const handleKey = e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendMessage(); } };
+
+  const handleClear = () => {
+    sessionVersionRef.current += 1;
+    queueRef.current.clear();
+    pendingContentRef.current.clear();
+    isProcessingRef.current = false;
+    setMessages([]);
+    setQueueCount(0);
+    setIsTyping(false);
+    setError(null);
+  };
 
 
   return (
@@ -184,7 +228,7 @@ export default function AIPage() {
                 </div>
               )}
               {messages.length > 0 && (
-                <button className="btn btn-ghost btn-sm" onClick={() => { setMessages([]); queueRef.current.clear(); setQueueCount(0); }} aria-label="Clear conversation">
+                <button className="btn btn-ghost btn-sm" onClick={handleClear} aria-label="Clear conversation">
                   <RotateCcw size={14} /> Clear
                 </button>
               )}
